@@ -199,6 +199,19 @@ h3 {
     flex: 1;
 }
 
+details#material-list:not([open]) {
+    flex: none;
+}
+
+#material-list summary {
+    margin: 0.5em 0 0.3em;
+    cursor: pointer;
+}
+
+#material-list summary h3 {
+    display: inline;
+}
+
 #materials_filter {
     box-sizing: border-box;
     width: 100%;
