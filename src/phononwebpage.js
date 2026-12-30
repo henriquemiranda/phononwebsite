@@ -885,9 +885,10 @@ export class PhononWebpage {
             this.dispersion.refreshAppearance(this.getDispersionOptions());
         } else {
             this.dispersion.update(this.phonon, this.getDispersionOptions());
-            if (this.dispersion.selectModePoint) {
-                this.dispersion.selectModePoint(this.phonon, this.k, this.n);
-            }
+        }
+        //the chart may have been rebuilt, which drops the selected point
+        if (this.dispersion.selectModePoint) {
+            this.dispersion.selectModePoint(this.phonon, this.k, this.n);
         }
         if (this.dispersion.reflow) {
             this.dispersion.reflow();
