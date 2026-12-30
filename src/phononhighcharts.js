@@ -15,6 +15,7 @@ export class PhononHighcharts {
         this.currentOptions = {};
         this.selectedPoint = null;
         this.selectedBandIndex = null;
+        this.selectedK = null;
         this.selectedX = null;
 
         let phonon = this.phonon;
@@ -145,6 +146,11 @@ export class PhononHighcharts {
             }
         }
 
+        this.clearSelection();
+    }
+
+    clearSelection() {
+        this.selectedPoint = null;
         this.selectedBandIndex = null;
         this.selectedK = null;
         this.selectedX = null;
@@ -539,6 +545,8 @@ export class PhononHighcharts {
             this.chart.destroy();
             this.chart = null;
         }
+        //the selected point belonged to the chart that was just destroyed
+        this.clearSelection();
         this.chart = globalThis.Highcharts.chart(this.container[0], this.HighchartsOptions);
         this.refreshLegendAndWeights();
     }
