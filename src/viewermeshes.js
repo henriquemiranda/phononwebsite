@@ -24,6 +24,8 @@ export function buildBondList(atomobjects, bondRules, getBondRuleKey, getDefault
                 bonds.push({
                     a: atomA.position,
                     b: atomB.position,
+                    a_index: i,
+                    b_index: j,
                     a_atom_number: atomA.atom_number,
                     b_atom_number: atomB.atom_number,
                     baseLength: distance,

@@ -100,6 +100,11 @@ Features
 You can export an animated `.gif` with a particular mode using the `gif` button.
 WebM export is also available in browsers that support native `MediaRecorder`.
 
+Coordination polyhedra can be shown around the atoms of each species with the `Polyhedra`
+controls. Their corners are the atoms bonded to the center and move with them during the
+animation. Atoms outside of the chosen repetitions are added when they are needed to
+complete a polyhedron.
+
 If you want to share your own data with someone else, you can pass URL parameters in
 the following format:
 

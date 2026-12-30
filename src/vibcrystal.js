@@ -10,6 +10,7 @@ import { StructureViewerBase } from './structureviewerbase.js';
 import { buildCrystalBondRules, getChemicalBondLimit } from './bonding.js';
 import { createAtomSphereGeometry, createBondCylinderGeometry, createCellLineObject } from './viewergeometry.js';
 import { buildBondList, getViewerAtomRadius } from './viewermeshes.js';
+import { buildPolyhedron, describePolyhedronSites, findCellNeighbors, findMissingCornerAtoms, getCellAtomPosition } from './polyhedra.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const vec_y = new THREE.Vector3( 0, 1, 0 );
@@ -212,6 +213,20 @@ export class VibCrystal extends StructureViewerBase {
         this.bondmeshes = [];
         this.arrowmesh = null;
         this.bonds = [];
+
+        //polyhedra
+        this.polyhedraCenters = new Set(); //atomic numbers of the species with polyhedra
+        this.polyhedraColorOverrides = {};
+        this.polyhedraOpacity = 0.4;
+        this.defaultPolyhedraOpacity = this.polyhedraOpacity;
+        this.minPolyhedraOpacity = 0.05;
+        this.polyhedraEdgeColor = 0x333333;
+        this.polyhedrameshes = [];
+        this.polyhedraPositions = null;
+        this.repetitions = null;
+        this.kpoint = null;
+        this.extraAtoms = []; //atoms outside of the repetitions needed to complete the polyhedra
+
         this.instanceDummy = new THREE.Object3D();
         this.animateFrame = this.animate.bind(this);
         this.captureK = null;
@@ -813,6 +828,163 @@ export class VibCrystal extends StructureViewerBase {
         bindEnterToApply([domAtomRadiusInput, domBondRadiusInput, domArrowRadiusInput], applyAppearanceSettings);
     }
 
+    setPolyhedraControls(domCentersList, domOpacityRange, domResetButton) {
+        /*
+        link the controls that choose which species have polyhedra and how they look
+        */
+        let self = this;
+        this.dom_polyhedra_centers_list = domCentersList;
+        this.dom_polyhedra_opacity_range = domOpacityRange;
+
+        if (domCentersList && domCentersList.length) {
+            domCentersList.on('change', 'input[data-polyhedra-toggle]', function() {
+                self.setPolyhedraVisible(Number(this.getAttribute('data-polyhedra-toggle')), this.checked);
+            });
+            domCentersList.on('change', 'input[data-polyhedra-color]', function() {
+                self.setPolyhedraColor(Number(this.getAttribute('data-polyhedra-color')), this.value);
+            });
+        }
+
+        if (domOpacityRange && domOpacityRange.length) {
+            domOpacityRange.attr('min', this.minPolyhedraOpacity);
+            domOpacityRange.attr('max', 1);
+            domOpacityRange.attr('step', 0.05);
+            domOpacityRange.val(this.polyhedraOpacity);
+            domOpacityRange.on('input change', function() {
+                self.setPolyhedraOpacity(this.value);
+            });
+        }
+
+        if (domResetButton && domResetButton.length) {
+            domResetButton.click(function() {
+                self.polyhedraCenters.clear();
+                self.polyhedraColorOverrides = {};
+                self.polyhedraOpacity = self.defaultPolyhedraOpacity;
+                if (domOpacityRange && domOpacityRange.length) {
+                    domOpacityRange.val(self.polyhedraOpacity);
+                }
+                self.updatelocal();
+            });
+        }
+
+        this.refreshPolyhedraUI();
+    }
+
+    setPolyhedraVisible(atomNumber, visible) {
+        /*
+        add or remove the polyhedra centered on the atoms of a species
+        */
+        if (visible) {
+            this.polyhedraCenters.add(atomNumber);
+        } else {
+            this.polyhedraCenters.delete(atomNumber);
+        }
+        this.updatelocal();
+    }
+
+    setPolyhedraColor(atomNumber, colorValue) {
+        let atomColor = this.getAtomColorHex(atomNumber);
+        let color = this.normalizeColorHex(colorValue, atomColor);
+        // As for the atoms, a color equal to the default one keeps following it
+        if (color === atomColor) {
+            delete this.polyhedraColorOverrides[atomNumber];
+        } else {
+            this.polyhedraColorOverrides[atomNumber] = color;
+        }
+        this.refreshPolyhedraMaterials();
+    }
+
+    getPolyhedraColorHex(atomNumber) {
+        if (Object.prototype.hasOwnProperty.call(this.polyhedraColorOverrides, atomNumber)) {
+            return this.polyhedraColorOverrides[atomNumber];
+        }
+        return this.getAtomColorHex(atomNumber);
+    }
+
+    setPolyhedraOpacity(value) {
+        value = Number(value);
+        if (!Number.isFinite(value)) {
+            return;
+        }
+        this.polyhedraOpacity = Math.min(1, Math.max(this.minPolyhedraOpacity, value));
+        this.refreshPolyhedraMaterials();
+    }
+
+    refreshPolyhedraMaterials() {
+        for (let i=0; i<this.polyhedrameshes.length; i++) {
+            let { mesh, atomNumber } = this.polyhedrameshes[i];
+            mesh.material.color.setHex(this.getPolyhedraColorHex(atomNumber));
+            mesh.material.opacity = this.polyhedraOpacity;
+            mesh.material.depthWrite = this.polyhedraOpacity >= 0.999;
+        }
+        this.needsRender = true;
+    }
+
+    getPolyhedraCellNeighbors() {
+        /*
+        atoms bonded to each atom of the unit cell, or null if there is no periodic structure
+        */
+        let phonon = this.phonon;
+        if (!phonon || !phonon.lat || !phonon.atom_pos_car) {
+            return null;
+        }
+        return findCellNeighbors(
+            phonon.lat,
+            phonon.atom_pos_car,
+            phonon.atom_numbers,
+            this.bondRules,
+            this.getBondRuleKey.bind(this)
+        );
+    }
+
+    refreshPolyhedraUI() {
+        let domList = this.dom_polyhedra_centers_list;
+        if (!domList || !domList.length) {
+            return;
+        }
+
+        domList.empty();
+        let cellNeighbors = this.getPolyhedraCellNeighbors();
+        if (!cellNeighbors) {
+            return;
+        }
+
+        let sites = describePolyhedronSites(this.phonon.lat, this.phonon.atom_pos_car, cellNeighbors);
+        let sitesBySpecies = new Map();
+        for (let i=0; i<sites.length; i++) {
+            let atomNumber = this.phonon.atom_numbers[i];
+            if (!sitesBySpecies.has(atomNumber)) {
+                sitesBySpecies.set(atomNumber, []);
+            }
+            sitesBySpecies.get(atomNumber).push(sites[i]);
+        }
+
+        sitesBySpecies.forEach((speciesSites, atomNumber) => {
+            let symbol = atomic_data.atomic_symbol[atomNumber];
+            let valid = speciesSites.filter((site) => !site.problem);
+            let available = valid.length > 0;
+            let description;
+            if (available) {
+                let corners = Array.from(new Set(valid.map((site) => site.corners))).sort((a, b) => a - b);
+                description = corners.join(', ') + ' corners';
+            } else {
+                description = Array.from(new Set(speciesSites.map((site) => site.problem))).join(', ');
+            }
+            let disabled = available ? '' : ' disabled';
+            let checked = available && this.polyhedraCenters.has(atomNumber) ? ' checked' : '';
+
+            domList.append(
+                '<div class="appearance-controls polyhedra-center' + (available ? '' : ' unavailable') + '">' +
+                '<label><input type="checkbox" data-polyhedra-toggle="' + atomNumber + '"' + checked + disabled + '>' +
+                createAtomBadgeHtml(symbol, atomNumber, this.getAtomColorHex.bind(this)) + '</label>' +
+                '<input type="color" data-polyhedra-color="' + atomNumber + '" aria-label="' + symbol + ' polyhedra color"' +
+                ' value="' + this.colorToInputHex(this.getPolyhedraColorHex(atomNumber)) + '"' + disabled + '>' +
+                '<span>' + description + '</span>' +
+                '</div>'
+            );
+        });
+    }
+
     init() {
         /*
         Initialize the phonon animation
@@ -1117,6 +1289,8 @@ export class VibCrystal extends StructureViewerBase {
         this.refreshAtomMeshColors();
         this.refreshBondMeshColors();
         this.refreshArrowColors();
+        this.refreshPolyhedraMaterials();
+        this.refreshPolyhedraUI();
         if (notifyAppearanceUpdate && typeof this.onAppearanceUpdated === 'function') {
             this.onAppearanceUpdated();
         }
@@ -1132,6 +1306,120 @@ export class VibCrystal extends StructureViewerBase {
           this.scene.add(createCellLineObject(lat, this.geometricCenter));
         }
 
+    }
+
+    findPolyhedraSites() {
+        /*
+        Find which atoms of the unit cell are the center of a polyhedron, and set the extra
+        atoms needed to complete the polyhedra at the border of the repetitions
+        */
+        this.extraAtoms = [];
+        if (!this.polyhedraCenters.size || !this.repetitions || !this.kpoint) {
+            return new Set();
+        }
+        let cellNeighbors = this.getPolyhedraCellNeighbors();
+        if (!cellNeighbors) {
+            return new Set();
+        }
+
+        let atomNumbers = this.phonon.atom_numbers;
+        let sites = describePolyhedronSites(this.phonon.lat, this.phonon.atom_pos_car, cellNeighbors);
+        let centerSites = new Set();
+        for (let i=0; i<sites.length; i++) {
+            if (!sites[i].problem && this.polyhedraCenters.has(atomNumbers[i])) {
+                centerSites.add(i);
+            }
+        }
+        this.extraAtoms = findMissingCornerAtoms(cellNeighbors, centerSites, this.repetitions);
+        return centerSites;
+    }
+
+    addPolyhedra(natoms, centerSites) {
+        /*
+        Build the polyhedra centered on the first natoms atoms, which are the ones inside of
+        the repetitions.
+
+        All the geometries share one position buffer with a vertex for each atom, so that the
+        corners are always at the position of the atoms. The shape is found for the atoms at
+        equilibrium and is kept during the animation.
+        */
+        if (!centerSites.size) {
+            return;
+        }
+
+        //the corners are the atoms bonded to the center
+        let cornersByCenter = new Map();
+        for (let i=0; i<natoms; i++) {
+            if (centerSites.has(this.atoms[i][0])) {
+                cornersByCenter.set(i, []);
+            }
+        }
+        for (let i=0; i<this.bonds.length; i++) {
+            let { a_index, b_index } = this.bonds[i];
+            if (cornersByCenter.has(a_index)) { cornersByCenter.get(a_index).push(b_index); }
+            if (cornersByCenter.has(b_index)) { cornersByCenter.get(b_index).push(a_index); }
+        }
+
+        let facesBySpecies = new Map();
+        let edges = [];
+        cornersByCenter.forEach((corners, center) => {
+            let polyhedron = buildPolyhedron(corners.map((corner) => this.atompos[corner]), corners);
+            if (!polyhedron) {
+                return;
+            }
+            let atomNumber = this.atomobjects[center].atom_number;
+            if (!facesBySpecies.has(atomNumber)) {
+                facesBySpecies.set(atomNumber, []);
+            }
+            let faces = facesBySpecies.get(atomNumber);
+            for (let i=0; i<polyhedron.faces.length; i++) { faces.push(polyhedron.faces[i]); }
+            for (let i=0; i<polyhedron.edges.length; i++) { edges.push(polyhedron.edges[i]); }
+        });
+        if (!facesBySpecies.size) {
+            return;
+        }
+
+        this.polyhedraPositions = new THREE.BufferAttribute(new Float32Array(3 * this.atomobjects.length), 3);
+        this.polyhedraPositions.setUsage(THREE.DynamicDrawUsage);
+
+        facesBySpecies.forEach((faces, atomNumber) => {
+            let geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', this.polyhedraPositions);
+            geometry.setIndex(faces);
+
+            let materialConfig = {
+                color: this.getPolyhedraColorHex(atomNumber),
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: this.polyhedraOpacity,
+                depthWrite: this.polyhedraOpacity >= 0.999,
+                //keep the edge lines visible on top of opaque faces
+                polygonOffset: true,
+                polygonOffsetFactor: 1,
+                polygonOffsetUnits: 1
+            };
+            if (this.shading) {
+                //the normals are computed on the GPU, so they follow the faces as they tilt
+                materialConfig.flatShading = true;
+            }
+
+            let mesh = new THREE.Mesh(geometry, this.createShadedMaterial(materialConfig));
+            mesh.name = "polyhedra-" + atomNumber;
+            mesh.frustumCulled = false;
+            this.scene.add(mesh);
+            this.polyhedrameshes.push({ mesh: mesh, atomNumber: atomNumber });
+        });
+
+        let edgesGeometry = new THREE.BufferGeometry();
+        edgesGeometry.setAttribute('position', this.polyhedraPositions);
+        edgesGeometry.setIndex(edges);
+        let lines = new THREE.LineSegments(
+            edgesGeometry,
+            new THREE.LineBasicMaterial({ color: this.polyhedraEdgeColor })
+        );
+        lines.name = "polyhedra-edges";
+        lines.frustumCulled = false;
+        this.scene.add(lines);
     }
 
     addStructure(atoms,atom_numbers) {
@@ -1150,6 +1438,8 @@ export class VibCrystal extends StructureViewerBase {
         this.atompos = [];
         this.atomvel = [];
         this.bonds = [];
+        this.polyhedrameshes = [];
+        this.polyhedraPositions = null;
         this.nndist = this.phonon.nndist+0.05;
 
         //get geometric center
@@ -1160,6 +1450,17 @@ export class VibCrystal extends StructureViewerBase {
         }
         geometricCenter.multiplyScalar(1.0/atoms.length);
         this.geometricCenter = geometricCenter;
+
+        //add the atoms that complete the polyhedra after computing the geometric center,
+        //so that the structure does not move when the polyhedra are shown
+        let natoms = atoms.length;
+        let polyhedraSites = this.findPolyhedraSites();
+        this.updateVibrationComponents();
+        if (this.extraAtoms.length) {
+            atoms = atoms.concat(this.extraAtoms.map(({ index, cell }) => (
+                [index, ...getCellAtomPosition(this.phonon.lat, this.phonon.atom_pos_car[index], cell)]
+            )));
+        }
 
         // Build one instanced mesh per atom type/material.
         let instancesPerType = new Map();
@@ -1311,6 +1612,8 @@ export class VibCrystal extends StructureViewerBase {
             this.refreshBondMeshColors();
         }
 
+        this.addPolyhedra(natoms, polyhedraSites);
+
         this.updateDynamicTransforms();
     }
 
@@ -1326,6 +1629,31 @@ export class VibCrystal extends StructureViewerBase {
                 child.dispose();
             }
             scene.remove(child);
+        }
+    }
+
+    updateVibrationComponents() {
+        /*
+        Store the real and imaginary parts of the displacements of all the displayed atoms.
+
+        The extra atoms move as their copy in the first unit cell (which are the first atoms
+        in the list) times the phase exp(i*2*pi*k.R) of the cell R where they are.
+        */
+        this.vibrationComponents = (this.vibrations || []).map((v) => [
+            getComplexParts(v[0]),
+            getComplexParts(v[1]),
+            getComplexParts(v[2])
+        ]);
+
+        for (let i=0; i<this.extraAtoms.length; i++) {
+            let { index, cell } = this.extraAtoms[i];
+            let phase = mat.vec_dot(this.kpoint, cell) * 2.0 * mat.pi;
+            let phaseRe = Math.cos(phase);
+            let phaseIm = Math.sin(phase);
+            this.vibrationComponents.push(this.vibrationComponents[index].map(([re, im]) => [
+                re * phaseRe - im * phaseIm,
+                re * phaseIm + im * phaseRe
+            ]));
         }
     }
 
@@ -1351,11 +1679,14 @@ export class VibCrystal extends StructureViewerBase {
         this.atoms      = phononweb.atoms;
         this.captureK   = Number(phononweb.k);
         this.captureN   = Number(phononweb.n);
-        this.vibrationComponents = this.vibrations.map((v) => [
-            getComplexParts(v[0]),
-            getComplexParts(v[1]),
-            getComplexParts(v[2])
-        ]);
+        this.kpoint     = this.phonon.kpoints ? this.phonon.kpoints[this.captureK] : null;
+        if (!sameStructure) {
+            //the repetitions are text when they come from the input boxes
+            let repetitions = [phononweb.nx, phononweb.ny, phononweb.nz].map((n) => Math.ceil(Number(n)));
+            this.repetitions = repetitions.every((n) => n > 0) ? repetitions : null;
+            this.extraAtoms = [];
+        }
+        this.updateVibrationComponents();
         if (this.autoBondRulesSourcePhonon !== this.phonon || !Object.keys(this.bondRules).length) {
             this.initializeBondRulesFromAtoms(this.atoms, this.phonon.atom_numbers);
             this.autoBondRulesSourcePhonon = this.phonon;
@@ -1388,6 +1719,7 @@ export class VibCrystal extends StructureViewerBase {
         this.addStructure(this.atoms,this.phonon.atom_numbers);
         this.addCell(this.phonon.lat);
         this.adjustCovalentRadiiSelect();
+        this.refreshPolyhedraUI();
         if (notifyAppearanceUpdate && typeof this.onAppearanceUpdated === 'function') {
             this.onAppearanceUpdated();
         }
@@ -1480,7 +1812,8 @@ export class VibCrystal extends StructureViewerBase {
 
     updateDynamicTransforms(phaseRe, phaseIm) {
         /*
-        update the atoms, bonds and arrows instance matrices for the given phase
+        update the atoms, bonds and arrows instance matrices and the corners of the
+        polyhedra for the given phase
         */
         if (phaseRe === undefined) {
             [phaseRe, phaseIm] = this.getPhaseFactors();
@@ -1493,6 +1826,7 @@ export class VibCrystal extends StructureViewerBase {
 
         //update positions according to vibrational modes
         let arrowmesh = this.arrows ? this.arrowmesh : null;
+        let polyhedraArray = this.polyhedraPositions ? this.polyhedraPositions.array : null;
         let dummy = this.instanceDummy;
         let s = .5*this.arrowScale/this.amplitude;
         for (let i=0; i<atomobjects.length; i++) {
@@ -1517,6 +1851,13 @@ export class VibCrystal extends StructureViewerBase {
             matrixArray[offset + 12] = x;
             matrixArray[offset + 13] = y;
             matrixArray[offset + 14] = z;
+
+            //the corners of the polyhedra are the atoms
+            if (polyhedraArray) {
+                polyhedraArray[3 * i] = x;
+                polyhedraArray[3 * i + 1] = y;
+                polyhedraArray[3 * i + 2] = z;
+            }
 
             if (arrowmesh) {
 
@@ -1564,6 +1905,9 @@ export class VibCrystal extends StructureViewerBase {
         }
         if (arrowmesh) {
             arrowmesh.instanceMatrix.needsUpdate = true;
+        }
+        if (this.polyhedraPositions) {
+            this.polyhedraPositions.needsUpdate = true;
         }
     }
 
