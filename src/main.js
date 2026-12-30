@@ -96,6 +96,11 @@ v.setAdvancedAppearanceControls(
     $('#appearance_reset_bonds_button'),
     $('#appearance_reset_vectors_button'),
 );
+v.setPolyhedraControls(
+    $('#polyhedra_centers_list'),
+    $('#polyhedra_opacity_range'),
+    $('#appearance_reset_polyhedra_button'),
+);
 v.setAppearanceUpdatedCallback(() => p.refreshAppearanceUI());
 
 // check if webgl is available

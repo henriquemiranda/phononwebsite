@@ -490,6 +490,30 @@ ap {
     gap: 6px;
 }
 
+.advanced-appearance .polyhedra-center {
+    flex-wrap: wrap;
+    margin-bottom: 4px;
+}
+
+.advanced-appearance .polyhedra-center input[type="color"] {
+    flex-shrink: 0;
+}
+
+#polyhedra_opacity_range {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.advanced-appearance .polyhedra-center label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.advanced-appearance .polyhedra-center.unavailable {
+    opacity: 0.55;
+}
+
 .advanced-appearance input[type="number"] {
     width: 90px;
 }
